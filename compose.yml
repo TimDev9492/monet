@@ -26,6 +26,14 @@ services:
       API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env}
       MAX_SIDE: "1280"                # longest image side in px, lower = faster
       PYTHONUNBUFFERED: "1"
+      EBK_URL: "https://budgeting.tim-kluge.com"
+      EBK_TOKEN: "${EBK_TOKEN}"
+      EBK_TIMEZONE: "Europe/Berlin"
+      EBK_DEFAULT_ACCOUNT: "Checking"
+      EBK_ACCOUNT_MAP: "{\"paypal\": \"Primary\", \"apple_pay\": \"Primary\", \"cash\": \"Primary\"}"
+      EBK_FALLBACK_EXPENSE_CATEGORY: "Miscellaneous"
+      EBK_FALLBACK_INCOME_CATEGORY: "Miscellaneous"
+      MIN_CONFIDENCE: "0.5"
     ports:
       - "127.0.0.1:8000:8000"         # Caddy: reverse_proxy 127.0.0.1:8000
     mem_limit: 256m
