@@ -1,3 +1,4 @@
 venv/
 src/assets/*
 .env
+local/
