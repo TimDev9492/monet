@@ -199,6 +199,16 @@ async def marker_exists(ebk: Ebk, marker: str) -> bool:
     return bool(result.get("items"))
 
 
+async def upload_picture(ebk: Ebk, jpeg: bytes, image_id: str) -> str:
+    """Upload the screenshot; the returned picture id is then linked via pictureIds."""
+    result = await ebk.call(
+        "POST",
+        "transaction/pictures/upload.json",
+        files={"picture": (f"{image_id}.jpg", jpeg, "image/jpeg")},
+    )
+    return result["pictureId"]
+
+
 # --- Helpers ----------------------------------------------------------------
 def to_cents(amount: float) -> int:
     return int((Decimal(str(amount)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
@@ -240,7 +250,7 @@ def build_comment(p: Payment, marker: str, part: int, parts: int) -> str:
 
 
 async def book_payment(
-    ebk: Ebk, lookups: Lookups, p: Payment, image_id: str, index: int, spread_months: int
+    ebk: Ebk, lookups: Lookups, p: Payment, image_id: str, jpeg: bytes, index: int, spread_months: int
 ) -> dict:
     base = {"index": index, "merchant": p.merchant, "amount": p.amount, "direction": p.direction}
 
@@ -269,13 +279,23 @@ async def book_payment(
 
     tag_id = await get_or_create_tag(ebk, lookups, p.merchant)
     first_date = parse_date(p.date)
-    created, duplicates = [], 0
+    created, duplicates, picture_errors = [], 0, []
 
     for part, part_cents in enumerate(split_cents(cents, spread_months)):
         marker = f"[monet:{image_id}:{index}:{part}]"
         if await marker_exists(ebk, marker):
             duplicates += 1
             continue
+
+        # A picture can only belong to one transaction, so upload one copy per
+        # transaction (one per month part when spreading, one per payment).
+        # A failed upload must not block the booking itself.
+        picture_ids: list[str] = []
+        try:
+            picture_ids.append(await upload_picture(ebk, jpeg, image_id))
+        except (httpx.HTTPError, EbkError) as exc:
+            picture_errors.append(f"part {part}: {exc}")
+
         ts, offset = to_ebk_time(add_months(first_date, part))
         tx = await ebk.call(
             "POST",
@@ -288,13 +308,17 @@ async def book_payment(
                 "sourceAccountId": account["id"],
                 "sourceAmount": part_cents,
                 "tagIds": [tag_id] if tag_id else [],
+                "pictureIds": picture_ids,
                 "comment": build_comment(p, marker, part, spread_months),
             },
         )
         created.append(tx["id"])
 
     status = "created" if created else "duplicate"
-    return {**base, "status": status, "account": account_name, "transaction_ids": created, "duplicates": duplicates}
+    result = {**base, "status": status, "account": account_name, "transaction_ids": created, "duplicates": duplicates}
+    if picture_errors:
+        result["picture_errors"] = picture_errors
+    return result
 
 
 def prepare_image(raw: bytes) -> bytes:
@@ -384,7 +408,7 @@ async def upload(
         bookings = []
         for i, payment in enumerate(parsed.payments):
             try:
-                bookings.append(await book_payment(ebk, lookups, payment, image_id, i, spread_months))
+                bookings.append(await book_payment(ebk, lookups, payment, image_id, jpeg, i, spread_months))
             except (httpx.HTTPError, EbkError) as exc:
                 bookings.append({"index": i, "merchant": payment.merchant, "status": "error", "reason": str(exc)})
 
