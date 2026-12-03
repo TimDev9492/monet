@@ -1,0 +1,34 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      OLLAMA_NUM_PARALLEL: "1"        # one request at a time, CPU-only VM
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_KEEP_ALIVE: "5m"        # keep the model in RAM between uploads
+    cpus: 6
+    mem_limit: 4000m                  # leaves headroom for the OS and the app
+    # No ports published: only the app container can reach Ollama.
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - ollama
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      # MODEL: qwen3-vl:2b-instruct
+      # MODEL: qwen3-vl:4b-instruct
+      # MODEL: gemma4:e2b
+      MODEL: gemma4:e4b
+      API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env}
+      MAX_SIDE: "1280"                # longest image side in px, lower = faster
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "127.0.0.1:8000:8000"         # Caddy: reverse_proxy 127.0.0.1:8000
+    mem_limit: 256m
+
+volumes:
+  ollama_data:
