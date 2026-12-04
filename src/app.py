@@ -65,7 +65,7 @@ class Payment(BaseModel):
     currency: str = Field(description="ISO code such as EUR, or empty string")
     merchant: str = Field(description="Merchant or counterparty name, or empty string")
     date: str = Field(description="YYYY-MM-DD, or empty string if not visible")
-    payment_method: Literal["apple_pay", "paypal", "card", "bank_transfer", "cash", "unknown"]
+    payment_method: Literal["paypal", "bank_account", "transfer", "cash", "unknown"]
     category: str = Field(description="Best matching category from the allowed list, or empty string")
     description: str = Field(description="Give a detailed description of the products/services that were bought, or empty string")
     confidence: float = Field(description="0.0 to 1.0, how sure you are about the values")
@@ -77,7 +77,7 @@ class MultiplePayments(BaseModel):
 
 
 PROMPT = """You read screenshots of payment notifications, payment app screens and receipts
-(Apple Pay, PayPal, bank apps). Extract the most prominent payments, DO NOT include smaller
+(EC Card/Debit Card, PayPal, bank apps). Extract the most prominent payments, DO NOT include smaller
 payments that make up a larger payment. For payment direction, consider + and - (plus and minus)
 sign as well as color or any surrounding text.
 
@@ -87,6 +87,8 @@ Rules:
   "transfer" if it moves between the user's own accounts.
 - currency: ISO code like EUR.
 - date: YYYY-MM-DD. Resolve words like "Today" or "Yesterday" using today's date: {today}.
+- payment_method: Use unknown if you are unsure. Apple Pay as well as EC card or Debit card payments
+  almost always belong to 'bank_account'
 - category: choose the best match from this list, or an empty string if nothing fits:
 {categories}
 - Use an empty string for text fields that are not visible. Never guess.
