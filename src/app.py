@@ -1,7 +1,9 @@
-"""Upload a screenshot. A local vision-language model (via Ollama) extracts the
-payments, and they are created as transactions in ezBookkeeping.
+"""Upload a screenshot and/or a voice note. A local multimodal model (via Ollama)
+extracts the payments, and they are created as transactions in ezBookkeeping.
 
 TLS is handled by Caddy in front of this app; the app itself speaks plain HTTP.
+
+Requires `ffmpeg` on the PATH (used to normalise uploaded audio).
 """
 
 import asyncio
@@ -12,9 +14,13 @@ import hmac
 import io
 import json
 import os
+import tempfile
 import time
+import wave
+from asyncio.subprocess import DEVNULL, PIPE
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -38,6 +44,14 @@ MAX_SIDE = int(os.environ.get("MAX_SIDE", "1280"))
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MIN_CONFIDENCE = float(os.environ.get("MIN_CONFIDENCE", "0.5"))
 MAX_SPREAD_MONTHS = 36
+NUM_CTX = int(os.environ.get("NUM_CTX", "4096"))  # raise (e.g. 8192) if image + audio get truncated
+
+# --- Audio settings ---------------------------------------------------------
+MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_AUDIO_SECONDS = int(os.environ.get("MAX_AUDIO_SECONDS", "30"))
+AUDIO_SAMPLE_RATE = 16000
+MIN_AUDIO_SECONDS = 0.3
+FFMPEG_TIMEOUT = 30.0
 
 # --- Notifications (ntfy) ---------------------------------------------------
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
@@ -77,11 +91,27 @@ class MultiplePayments(BaseModel):
     payments: list[Payment] = Field(description="All prominent payments extracted from this source, empty array if none is found")
 
 
-PROMPT = """You read screenshots of payment notifications, payment app screens and receipts
+# --- Prompt -----------------------------------------------------------------
+# Keyed by (has_image, has_audio).
+PROMPT_INTRO = {
+    (True, False): """You read screenshots of payment notifications, payment app screens and receipts
 (EC Card/Debit Card, PayPal, bank apps). Extract the most prominent payments, DO NOT include smaller
 payments that make up a larger payment. For payment direction, consider + and - (plus and minus)
-sign as well as color or any surrounding text.
+sign as well as color or any surrounding text.""",
+    (False, True): """You listen to a short voice note in which the user describes one or more payments they
+made or received. Extract every payment the speaker mentions. For payment direction, go by the
+speaker's wording (e.g. "paid", "bought", "spent" = expense; "received", "got refunded", "salary" = income).""",
+    (True, True): """You are given a screenshot of a payment notification, payment app screen or receipt
+AND a voice note from the user. The voice note adds context to the screenshot (what was bought, which
+category, how it was paid, corrections). If the voice note talks about the payment shown in the screenshot,
+merge both into ONE payment; where they conflict, the voice note wins. If the voice note also mentions
+further, separate payments that are not in the screenshot, include them as well. In the screenshot,
+extract only the most prominent payments and DO NOT include smaller payments that make up a larger
+payment. For payment direction, consider + and - (plus and minus) sign, color or surrounding text in
+the screenshot, and the speaker's wording in the voice note.""",
+}
 
+PROMPT_RULES = """
 Rules:
 - amount: positive number. Convert decimal commas (12,50) to decimal points (12.50).
 - direction: "expense" if money leaves the user, "income" if money arrives,
@@ -92,9 +122,31 @@ Rules:
   almost always belong to 'bank_account'
 - category: choose the best match from this list, or an empty string if nothing fits:
 {categories}
-- Use an empty string for text fields that are not visible. Never guess.
-- Return an empty payments array if the image shows no payment.
+- Use an empty string for text fields that are not {visible}. Never guess.
+{extra_rules}- Return an empty payments array if {no_payment}.
 """
+
+AUDIO_RULES = """- The speaker may use any language. Spoken amounts such as "twelve fifty" or "zwölf Euro fünfzig" mean 12.50.
+- payment_method: if the speaker says how they paid (PayPal, cash, card, bank transfer), use that.
+"""
+
+
+def build_prompt(has_image: bool, has_audio: bool, categories: list[str]) -> str:
+    if has_image and has_audio:
+        visible, no_payment = "visible or audible", "neither the image nor the audio contains a payment"
+    elif has_audio:
+        visible, no_payment = "mentioned", "the audio does not mention a payment"
+    else:
+        visible, no_payment = "visible", "the image shows no payment"
+    rules = PROMPT_RULES.format(
+        today=datetime.now(TZ).date().isoformat(),
+        categories="\n".join(f"  - {label}" for label in categories),
+        visible=visible,
+        extra_rules=AUDIO_RULES if has_audio else "",
+        no_payment=no_payment,
+    )
+    return PROMPT_INTRO[(has_image, has_audio)] + "\n" + rules
+
 
 app = FastAPI(title="monet-poc")
 inference_lock = asyncio.Lock()
@@ -258,8 +310,9 @@ async def notify(title: str, message: str, tags: str = "white_check_mark"):
         pass
 
 
-async def background_process_upload(raw: bytes, spread_months: int, image_id: str):
-    jpeg = prepare_image(raw)
+async def background_process_upload(
+    jpeg: bytes | None, wav: bytes | None, spread_months: int, image_id: str
+):
     async with ebk_client() as http:
         ebk = Ebk(http)
         try:
@@ -272,21 +325,26 @@ async def background_process_upload(raw: bytes, spread_months: int, image_id: st
         schema = MultiplePayments.model_json_schema()
         schema["$defs"]["Payment"]["properties"]["category"]["enum"] = labels + [""]
 
+        # Ollama's native /api/chat takes audio through the same base64 `images` list
+        # as pictures (the type is detected from the bytes). Audio goes first.
+        media: list[str] = []
+        if wav:
+            media.append(base64.b64encode(wav).decode())
+        if jpeg:
+            media.append(base64.b64encode(jpeg).decode())
+
         payload = {
             "model": MODEL,
-            "think": False,
+            "think": False,  # with thinking on, audio requests can come back empty
             "stream": False,
             "format": schema,
             "keep_alive": "30m",
-            "options": {"temperature": 0.1, "num_ctx": 4096},
+            "options": {"temperature": 0.1, "num_ctx": NUM_CTX},
             "messages": [
                 {
                     "role": "user",
-                    "content": PROMPT.format(
-                        today=datetime.now(TZ).date().isoformat(),
-                        categories="\n".join(f"  - {label}" for label in labels),
-                    ),
-                    "images": [base64.b64encode(jpeg).decode()],
+                    "content": build_prompt(jpeg is not None, wav is not None, labels),
+                    "images": media,
                 }
             ],
         }
@@ -313,7 +371,6 @@ async def background_process_upload(raw: bytes, spread_months: int, image_id: st
         bookings = []
         for i, payment in enumerate(parsed.payments):
             try:
-                base = {"index": i, "merchant": payment.merchant, "amount": payment.amount, "direction": payment.direction}
                 if payment.direction not in ("expense", "income"):
                     continue
                 if payment.confidence < MIN_CONFIDENCE:
@@ -341,11 +398,13 @@ async def background_process_upload(raw: bytes, spread_months: int, image_id: st
                     if await marker_exists(ebk, marker):
                         continue
 
+                    # Only the screenshot can be attached; ezBookkeeping pictures are images.
                     picture_ids = []
-                    try:
-                        picture_ids.append(await upload_picture(ebk, jpeg, image_id))
-                    except Exception:
-                        pass
+                    if jpeg:
+                        try:
+                            picture_ids.append(await upload_picture(ebk, jpeg, image_id))
+                        except Exception:
+                            pass
 
                     ts, offset = to_ebk_time(add_months(first_date, part))
                     await ebk.call(
@@ -363,10 +422,9 @@ async def background_process_upload(raw: bytes, spread_months: int, image_id: st
                             "comment": build_comment(payment, marker, part, spread_months),
                         },
                     )
-                # bookings.append(payment.merchant or "Transaction")
                 connective = 'to' if payment.direction == 'expense' else 'from'
                 bookings.append(f'[{payment.amount} {payment.currency} - {payment.direction} {connective} {payment.merchant}]')
-            except Exception as exc:
+            except Exception:
                 pass
 
         if bookings:
@@ -388,6 +446,52 @@ def prepare_image(raw: bytes) -> bytes:
     return out.getvalue()
 
 
+async def prepare_audio(raw: bytes) -> bytes:
+    """Decode any common audio/video container to 16 kHz mono 16-bit WAV."""
+    with tempfile.TemporaryDirectory() as tmp:
+        # Real files (not pipes): m4a/mp4 often need seeking, and WAV headers need a seekable output.
+        src, dst = Path(tmp, "in"), Path(tmp, "out.wav")
+        src.write_bytes(raw)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-nostdin", "-v", "error", "-i", str(src),
+                "-vn", "-ac", "1", "-ar", str(AUDIO_SAMPLE_RATE), "-c:a", "pcm_s16le", str(dst),
+                stdout=DEVNULL, stderr=PIPE,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=500, detail="ffmpeg is not installed on the server")
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise HTTPException(status_code=400, detail="Audio decoding timed out")
+        if proc.returncode != 0 or not dst.exists():
+            raise HTTPException(status_code=400, detail="File is not a readable audio file")
+        wav = dst.read_bytes()
+
+    try:
+        with wave.open(io.BytesIO(wav)) as w:
+            seconds = w.getnframes() / w.getframerate()
+    except (wave.Error, EOFError):
+        raise HTTPException(status_code=400, detail="File is not a readable audio file")
+    if seconds < MIN_AUDIO_SECONDS:
+        raise HTTPException(status_code=400, detail="Audio is empty")
+    if seconds > MAX_AUDIO_SECONDS:
+        raise HTTPException(
+            status_code=400, detail=f"Audio is {seconds:.0f}s long, the maximum is {MAX_AUDIO_SECONDS}s"
+        )
+    return wav
+
+
+async def read_upload(upload: UploadFile | None, limit: int) -> bytes:
+    if upload is None:
+        return b""
+    data = await upload.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(status_code=413, detail="File too large")
+    return data
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "model": MODEL}
@@ -396,7 +500,8 @@ async def health():
 @app.post("/upload")
 async def upload(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(None, description="Screenshot / receipt image (optional)"),
+    audio: UploadFile | None = File(None, description="Voice note (optional)"),
     spread_months: int = Form(1),
     authorization: str = Header(default=""),
 ):
@@ -405,13 +510,24 @@ async def upload(
     if not 1 <= spread_months <= MAX_SPREAD_MONTHS:
         raise HTTPException(status_code=400, detail=f"spread_months must be 1-{MAX_SPREAD_MONTHS}")
 
-    raw = await file.read(MAX_UPLOAD_BYTES + 1)
-    if len(raw) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
+    raw_image = await read_upload(file, MAX_UPLOAD_BYTES)
+    raw_audio = await read_upload(audio, MAX_AUDIO_UPLOAD_BYTES)
+    if not raw_image and not raw_audio:
+        raise HTTPException(status_code=400, detail="Provide an image ('file'), audio ('audio'), or both")
 
-    image_id = hashlib.sha256(raw).hexdigest()[:16]
-    
-    # Hand off execution to background task so the endpoint responds immediately
-    background_tasks.add_task(background_process_upload, raw, spread_months, image_id)
+    # Validate/convert up front so bad input gets a proper 400 instead of failing silently in the
+    # background task. The heavy part (inference + booking) still runs in the background.
+    jpeg = await asyncio.to_thread(prepare_image, raw_image) if raw_image else None
+    wav = await prepare_audio(raw_audio) if raw_audio else None
 
-    return {"status": "accepted", "image_id": image_id}
+    # Image-only uploads hash exactly as before, so existing dedup markers keep working.
+    image_id = hashlib.sha256(raw_image + (b"\x00" + raw_audio if raw_audio else b"")).hexdigest()[:16]
+
+    background_tasks.add_task(background_process_upload, jpeg, wav, spread_months, image_id)
+
+    return {
+        "status": "accepted",
+        "image_id": image_id,
+        "has_image": jpeg is not None,
+        "has_audio": wav is not None,
+    }
