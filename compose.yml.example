@@ -19,9 +19,6 @@ services:
       - ollama
     environment:
       OLLAMA_URL: http://ollama:11434
-      # MODEL: qwen3-vl:2b-instruct
-      # MODEL: qwen3-vl:4b-instruct
-      # MODEL: gemma4:e2b
       MODEL: gemma4:e4b
       API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env}
       MAX_SIDE: "1280"                # longest image side in px, lower = faster
@@ -30,7 +27,7 @@ services:
       EBK_TOKEN: "${EBK_TOKEN}"
       EBK_TIMEZONE: "Europe/Berlin"
       EBK_DEFAULT_ACCOUNT: "Primary Bank Account"
-      EBK_ACCOUNT_MAP: "{\"paypal\": \"PayPal\", \"cash\": \"Cash\", \"bank_account\": \"Primary Bank Account\"}"
+      EBK_ACCOUNT_MAP: '{"paypal": "PayPal", "cash": "Cash", "bank_account": "Primary Bank Account"}'
       EBK_FALLBACK_EXPENSE_CATEGORY: "Miscellaneous / Other Expense"
       EBK_FALLBACK_INCOME_CATEGORY: "Miscellaneous / Other Income"
       MIN_CONFIDENCE: "0.5"
