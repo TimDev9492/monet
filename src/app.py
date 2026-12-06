@@ -19,7 +19,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, UploadFile
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, ValidationError
 
@@ -39,22 +39,23 @@ MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MIN_CONFIDENCE = float(os.environ.get("MIN_CONFIDENCE", "0.5"))
 MAX_SPREAD_MONTHS = 36
 
+# --- Notifications (ntfy) ---------------------------------------------------
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
+NTFY_URL = os.environ.get("NTFY_URL", "https://ntfy.sh").rstrip("/")
+
 # --- ezBookkeeping settings -------------------------------------------------
 EBK_URL = os.environ.get("EBK_URL", "http://ezbookkeeping:8080").rstrip("/")
 EBK_TOKEN = os.environ["EBK_TOKEN"]
-EBK_TIMEZONE = os.environ.get("EBK_TIMEZONE", "UTC")  # IANA name, e.g. Europe/Berlin
-EBK_DEFAULT_ACCOUNT = os.environ["EBK_DEFAULT_ACCOUNT"]  # account name in ezBookkeeping
-# payment_method -> account name, e.g. {"paypal": "PayPal", "apple_pay": "Credit Card"}
+EBK_TIMEZONE = os.environ.get("EBK_TIMEZONE", "UTC")
+EBK_DEFAULT_ACCOUNT = os.environ["EBK_DEFAULT_ACCOUNT"]
 EBK_ACCOUNT_MAP: dict[str, str] = json.loads(os.environ.get("EBK_ACCOUNT_MAP", "{}"))
-# Used when the model picks no category or one of the wrong type
 EBK_FALLBACK_EXPENSE_CATEGORY = os.environ.get("EBK_FALLBACK_EXPENSE_CATEGORY", "")
 EBK_FALLBACK_INCOME_CATEGORY = os.environ.get("EBK_FALLBACK_INCOME_CATEGORY", "")
 EBK_MERCHANT_TAGS = os.environ.get("EBK_MERCHANT_TAGS", "true").lower() == "true"
-COMMENT_MAX_LEN = 200  # conservative; the server-side limit is not documented
+COMMENT_MAX_LEN = 200
 
 TZ = ZoneInfo(EBK_TIMEZONE)
 
-# ezBookkeeping enums (from the API docs)
 EBK_TX_INCOME, EBK_TX_EXPENSE = 2, 3
 EBK_CAT_INCOME, EBK_CAT_EXPENSE = "1", "2"
 
@@ -96,10 +97,9 @@ Rules:
 """
 
 app = FastAPI(title="monet-poc")
-inference_lock = asyncio.Lock()  # CPU only: one inference at a time
+inference_lock = asyncio.Lock()
 
 
-# --- ezBookkeeping client ---------------------------------------------------
 class EbkError(Exception):
     pass
 
@@ -128,11 +128,8 @@ def ebk_client() -> httpx.AsyncClient:
 
 
 class Lookups(BaseModel):
-    # label ("Parent / Sub") -> category id, per direction
     categories: dict[str, dict[str, str]]
-    # account name -> {"id": ..., "currency": ...}
     accounts: dict[str, dict[str, str]]
-    # lower-cased tag name -> tag id
     tags: dict[str, str]
 
 
@@ -143,7 +140,7 @@ async def load_lookups(ebk: Ebk) -> Lookups:
         for parent in raw_cats.get(key, []):
             if parent.get("hidden"):
                 continue
-            for sub in parent.get("subCategories") or []:  # only secondary categories are usable
+            for sub in parent.get("subCategories") or []:
                 if not sub.get("hidden"):
                     categories[kind][f"{parent['name']} / {sub['name']}"] = sub["id"]
 
@@ -152,7 +149,7 @@ async def load_lookups(ebk: Ebk) -> Lookups:
         if acc.get("hidden"):
             continue
         subs = acc.get("subAccounts") or []
-        if subs:  # parent accounts can't hold transactions; use their sub-accounts
+        if subs:
             for sub in subs:
                 if not sub.get("hidden"):
                     info = {"id": sub["id"], "currency": sub["currency"]}
@@ -177,7 +174,7 @@ def find_category(lookups: Lookups, direction: str, label: str) -> str | None:
     fallback = EBK_FALLBACK_EXPENSE_CATEGORY if direction == "expense" else EBK_FALLBACK_INCOME_CATEGORY
     if not fallback:
         return None
-    for name, cat_id in cats.items():  # accept "Parent / Sub" or just "Sub"
+    for name, cat_id in cats.items():
         if name == fallback or name.split(" / ", 1)[-1] == fallback:
             return cat_id
     return None
@@ -202,7 +199,6 @@ async def marker_exists(ebk: Ebk, marker: str) -> bool:
 
 
 async def upload_picture(ebk: Ebk, jpeg: bytes, image_id: str) -> str:
-    """Upload the screenshot; the returned picture id is then linked via pictureIds."""
     result = await ebk.call(
         "POST",
         "transaction/pictures/upload.json",
@@ -211,7 +207,6 @@ async def upload_picture(ebk: Ebk, jpeg: bytes, image_id: str) -> str:
     return result["pictureId"]
 
 
-# --- Helpers ----------------------------------------------------------------
 def to_cents(amount: float) -> int:
     return int((Decimal(str(amount)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
@@ -225,12 +220,10 @@ def add_months(d: date, n: int) -> date:
 
 def split_cents(total: int, parts: int) -> list[int]:
     base = total // parts
-    return [base] * (parts - 1) + [total - base * (parts - 1)]  # remainder on the last part
+    return [base] * (parts - 1) + [total - base * (parts - 1)]
 
 
 def to_ebk_time(d: date) -> tuple[int, int]:
-    """Unix time plus UTC offset in minutes. Today uses the current time; other dates
-    use noon so timezone shifts can't move them to a different day."""
     now = datetime.now(TZ)
     dt = now if d == now.date() else datetime(d.year, d.month, d.day, 12, 0, tzinfo=TZ)
     return int(dt.timestamp()), int(dt.utcoffset().total_seconds() // 60)
@@ -248,123 +241,32 @@ def build_comment(p: Payment, marker: str, part: int, parts: int) -> str:
     if parts > 1:
         text = f"{text} ({part + 1}/{parts})" if text else f"({part + 1}/{parts})"
     suffix = f" {marker}"
-    return text[: COMMENT_MAX_LEN - len(suffix)] + suffix  # marker must survive truncation
+    return text[: COMMENT_MAX_LEN - len(suffix)] + suffix
 
 
-async def book_payment(
-    ebk: Ebk, lookups: Lookups, p: Payment, image_id: str, jpeg: bytes, index: int, spread_months: int
-) -> dict:
-    base = {"index": index, "merchant": p.merchant, "amount": p.amount, "direction": p.direction}
-
-    if p.direction not in ("expense", "income"):
-        return {**base, "status": "skipped", "reason": f"direction '{p.direction}' is not booked"}
-    if p.confidence < MIN_CONFIDENCE:
-        return {**base, "status": "skipped", "reason": f"confidence {p.confidence} < {MIN_CONFIDENCE}"}
-    cents = to_cents(p.amount)
-    if cents <= 0:
-        return {**base, "status": "skipped", "reason": "amount must be positive"}
-
-    account_name = EBK_ACCOUNT_MAP.get(p.payment_method, EBK_DEFAULT_ACCOUNT)
-    account = lookups.accounts.get(account_name)
-    if not account:
-        return {**base, "status": "error", "reason": f"account '{account_name}' not found"}
-    if p.currency and p.currency.upper() != account["currency"].upper():
-        return {
-            **base,
-            "status": "skipped",
-            "reason": f"currency {p.currency} differs from account currency {account['currency']}",
-        }
-
-    category_id = find_category(lookups, p.direction, p.category)
-    if not category_id:
-        return {**base, "status": "error", "reason": f"no usable {p.direction} category (model said '{p.category}')"}
-
-    tag_id = await get_or_create_tag(ebk, lookups, p.merchant)
-    first_date = parse_date(p.date)
-    created, duplicates, picture_errors = [], 0, []
-
-    for part, part_cents in enumerate(split_cents(cents, spread_months)):
-        marker = f"[monet:{image_id}:{index}:{part}]"
-        if await marker_exists(ebk, marker):
-            duplicates += 1
-            continue
-
-        # A picture can only belong to one transaction, so upload one copy per
-        # transaction (one per month part when spreading, one per payment).
-        # A failed upload must not block the booking itself.
-        picture_ids: list[str] = []
-        try:
-            picture_ids.append(await upload_picture(ebk, jpeg, image_id))
-        except (httpx.HTTPError, EbkError) as exc:
-            picture_errors.append(f"part {part}: {exc}")
-
-        ts, offset = to_ebk_time(add_months(first_date, part))
-        tx = await ebk.call(
-            "POST",
-            "transactions/add.json",
-            json={
-                "type": EBK_TX_EXPENSE if p.direction == "expense" else EBK_TX_INCOME,
-                "categoryId": category_id,
-                "time": ts,
-                "utcOffset": offset,
-                "sourceAccountId": account["id"],
-                "sourceAmount": part_cents,
-                "tagIds": [tag_id] if tag_id else [],
-                "pictureIds": picture_ids,
-                "comment": build_comment(p, marker, part, spread_months),
-            },
-        )
-        created.append(tx["id"])
-
-    status = "created" if created else "duplicate"
-    result = {**base, "status": status, "account": account_name, "transaction_ids": created, "duplicates": duplicates}
-    if picture_errors:
-        result["picture_errors"] = picture_errors
-    return result
-
-
-def prepare_image(raw: bytes) -> bytes:
+async def notify(title: str, message: str, tags: str = "white_check_mark"):
+    if not NTFY_TOPIC:
+        return
     try:
-        img = Image.open(io.BytesIO(raw))
-        img = ImageOps.exif_transpose(img).convert("RGB")
+        async with httpx.AsyncClient() as client:
+            await client.post(
+                f"{NTFY_URL}/{NTFY_TOPIC}",
+                headers={"Title": title, "Tags": tags},
+                content=message.encode("utf-8"),
+            )
     except Exception:
-        raise HTTPException(status_code=400, detail="File is not a readable image")
-    img.thumbnail((MAX_SIDE, MAX_SIDE))  # fewer pixels = fewer image tokens = faster on CPU
-    out = io.BytesIO()
-    img.save(out, format="JPEG", quality=92)
-    return out.getvalue()
+        pass
 
 
-# --- Routes -----------------------------------------------------------------
-@app.get("/health")
-async def health():
-    return {"status": "ok", "model": MODEL}
-
-
-@app.post("/upload")
-async def upload(
-    file: UploadFile = File(...),
-    spread_months: int = Form(1),
-    authorization: str = Header(default=""),
-):
-    if not hmac.compare_digest(authorization, f"Bearer {API_TOKEN}"):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    if not 1 <= spread_months <= MAX_SPREAD_MONTHS:
-        raise HTTPException(status_code=400, detail=f"spread_months must be 1-{MAX_SPREAD_MONTHS}")
-
-    raw = await file.read(MAX_UPLOAD_BYTES + 1)
-    if len(raw) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-
-    image_id = hashlib.sha256(raw).hexdigest()[:16]  # used in the de-duplication marker
+async def background_process_upload(raw: bytes, spread_months: int, image_id: str):
     jpeg = prepare_image(raw)
-
     async with ebk_client() as http:
         ebk = Ebk(http)
-        try:  # fail fast, before the slow inference, if ezBookkeeping is unreachable
+        try:
             lookups = await load_lookups(ebk)
-        except (httpx.HTTPError, EbkError) as exc:
-            raise HTTPException(status_code=502, detail=f"ezBookkeeping lookup failed: {exc}")
+        except Exception as exc:
+            await notify("ezBookkeeping Error", f"Lookup failed: {exc}", "x")
+            return
 
         labels = sorted(set(lookups.categories["expense"]) | set(lookups.categories["income"]))
         schema = MultiplePayments.model_json_schema()
@@ -374,7 +276,7 @@ async def upload(
             "model": MODEL,
             "think": False,
             "stream": False,
-            "format": schema,  # constrains the output, including the category enum
+            "format": schema,
             "keep_alive": "30m",
             "options": {"temperature": 0.1, "num_ctx": 4096},
             "messages": [
@@ -396,7 +298,8 @@ async def upload(
                     resp = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
                     resp.raise_for_status()
             except httpx.HTTPError as exc:
-                raise HTTPException(status_code=502, detail=f"Ollama request failed: {exc}")
+                await notify("ezBookkeeping Error", f"Ollama request failed: {exc}", "x")
+                return
             elapsed = time.perf_counter() - started
 
         body = resp.json()
@@ -404,26 +307,109 @@ async def upload(
         try:
             parsed = MultiplePayments.model_validate_json(content)
         except ValidationError:
-            print(f"[{image_id}] invalid model output: {content!r}", flush=True)
-            raise HTTPException(status_code=422, detail="Model returned invalid JSON")
+            await notify("ezBookkeeping Error", "Model returned invalid JSON", "x")
+            return
 
         bookings = []
         for i, payment in enumerate(parsed.payments):
             try:
-                bookings.append(await book_payment(ebk, lookups, payment, image_id, jpeg, i, spread_months))
-            except (httpx.HTTPError, EbkError) as exc:
-                bookings.append({"index": i, "merchant": payment.merchant, "status": "error", "reason": str(exc)})
+                base = {"index": i, "merchant": payment.merchant, "amount": payment.amount, "direction": payment.direction}
+                if payment.direction not in ("expense", "income"):
+                    continue
+                if payment.confidence < MIN_CONFIDENCE:
+                    continue
+                cents = to_cents(payment.amount)
+                if cents <= 0:
+                    continue
 
-    result = {
-        "image_id": image_id,
-        "payments": parsed.model_dump(),
-        "bookings": bookings,
-        "meta": {
-            "model": MODEL,
-            "elapsed_s": round(elapsed, 1),
-            "prompt_tokens": body.get("prompt_eval_count"),
-            "output_tokens": body.get("eval_count"),
-        },
-    }
-    print(json.dumps(result, indent=2, ensure_ascii=False), flush=True)
-    return result
+                account_name = EBK_ACCOUNT_MAP.get(payment.payment_method, EBK_DEFAULT_ACCOUNT)
+                account = lookups.accounts.get(account_name)
+                if not account:
+                    continue
+
+                category_id = find_category(lookups, payment.direction, payment.category)
+                if not category_id:
+                    category_id = find_category(lookups, payment.direction, EBK_FALLBACK_EXPENSE_CATEGORY if payment.direction == "expense" else EBK_FALLBACK_INCOME_CATEGORY)
+                if not category_id:
+                    continue
+
+                tag_id = await get_or_create_tag(ebk, lookups, payment.merchant)
+                first_date = parse_date(payment.date)
+
+                for part, part_cents in enumerate(split_cents(cents, spread_months)):
+                    marker = f"[monet:{image_id}:{i}:{part}]"
+                    if await marker_exists(ebk, marker):
+                        continue
+
+                    picture_ids = []
+                    try:
+                        picture_ids.append(await upload_picture(ebk, jpeg, image_id))
+                    except Exception:
+                        pass
+
+                    ts, offset = to_ebk_time(add_months(first_date, part))
+                    await ebk.call(
+                        "POST",
+                        "transactions/add.json",
+                        json={
+                            "type": EBK_TX_EXPENSE if payment.direction == "expense" else EBK_TX_INCOME,
+                            "categoryId": category_id,
+                            "time": ts,
+                            "utcOffset": offset,
+                            "sourceAccountId": account["id"],
+                            "sourceAmount": part_cents,
+                            "tagIds": [tag_id] if tag_id else [],
+                            "pictureIds": picture_ids,
+                            "comment": build_comment(payment, marker, part, spread_months),
+                        },
+                    )
+                bookings.append(payment.merchant or "Transaction")
+            except Exception as exc:
+                pass
+
+        if bookings:
+            summary = ", ".join(bookings)
+            await notify("Transaction Added", f"Successfully recorded: {summary} ({round(elapsed, 1)}s)", "moneybag")
+        else:
+            await notify("Upload Processed", f"No valid payments extracted ({round(elapsed, 1)}s)", "information_source")
+
+
+def prepare_image(raw: bytes) -> bytes:
+    try:
+        img = Image.open(io.BytesIO(raw))
+        img = ImageOps.exif_transpose(img).convert("RGB")
+    except Exception:
+        raise HTTPException(status_code=400, detail="File is not a readable image")
+    img.thumbnail((MAX_SIDE, MAX_SIDE))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=92)
+    return out.getvalue()
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "model": MODEL}
+
+
+@app.post("/upload")
+async def upload(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    spread_months: int = Form(1),
+    authorization: str = Header(default=""),
+):
+    if not hmac.compare_digest(authorization, f"Bearer {API_TOKEN}"):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not 1 <= spread_months <= MAX_SPREAD_MONTHS:
+        raise HTTPException(status_code=400, detail=f"spread_months must be 1-{MAX_SPREAD_MONTHS}")
+
+    raw = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File too large")
+
+    image_id = hashlib.sha256(raw).hexdigest()[:16]
+    
+    # Hand off execution to background task so the endpoint responds immediately
+    background_tasks.add_task(background_process_upload, raw, spread_months, image_id)
+
+    return {"status": "accepted", "image_id": image_id}

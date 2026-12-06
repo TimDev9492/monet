@@ -2,3 +2,4 @@ venv/
 src/assets/*
 .env
 local/
+TODO.md
