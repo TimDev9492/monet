@@ -32,7 +32,7 @@ except ImportError:
 
 # --- Parser settings --------------------------------------------------------
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")
-MODEL = os.environ.get("MODEL", "qwen3-vl:2b-instruct")
+MODEL = os.environ.get("MODEL", "gemma4:e4b")
 API_TOKEN = os.environ["API_TOKEN"]
 MAX_SIDE = int(os.environ.get("MAX_SIDE", "1280"))
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
