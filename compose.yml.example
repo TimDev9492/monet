@@ -7,12 +7,12 @@ services:
     environment:
       OLLAMA_NUM_PARALLEL: "1"        # one request at a time, CPU-only VM
       OLLAMA_MAX_LOADED_MODELS: "1"
-      OLLAMA_KEEP_ALIVE: "5m"        # keep the model in RAM between uploads
+      OLLAMA_KEEP_ALIVE: "30m"        # keep the model in RAM between uploads
     cpus: 6
     mem_limit: 4000m                  # leaves headroom for the OS and the app
     # No ports published: only the app container can reach Ollama.
 
-  app:
+  monet:
     build: .
     restart: unless-stopped
     depends_on:
@@ -26,16 +26,16 @@ services:
       API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env}
       MAX_SIDE: "1280"                # longest image side in px, lower = faster
       PYTHONUNBUFFERED: "1"
-      EBK_URL: "https://budgeting.tim-kluge.com"
+      EBK_URL: "https://ezbookkeeping.example.com"
       EBK_TOKEN: "${EBK_TOKEN}"
       EBK_TIMEZONE: "Europe/Berlin"
-      EBK_DEFAULT_ACCOUNT: "Konto Sparkasse"
-      EBK_ACCOUNT_MAP: "{\"paypal\": \"PayPal\", \"cash\": \"Cash\", \"bank_account\": \"Konto Sparkasse\"}"
+      EBK_DEFAULT_ACCOUNT: "Primary Bank Account"
+      EBK_ACCOUNT_MAP: "{\"paypal\": \"PayPal\", \"cash\": \"Cash\", \"bank_account\": \"Primary Bank Account\"}"
       EBK_FALLBACK_EXPENSE_CATEGORY: "Miscellaneous / Other Expense"
       EBK_FALLBACK_INCOME_CATEGORY: "Miscellaneous / Other Income"
       MIN_CONFIDENCE: "0.5"
     ports:
-      - "127.0.0.1:8000:8000"         # Caddy: reverse_proxy 127.0.0.1:8000
+      - ${MONET_PORTS:?127.0.0.1:8000:8000}
     mem_limit: 256m
 
 volumes:

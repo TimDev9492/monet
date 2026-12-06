@@ -3,3 +3,4 @@ src/assets/*
 .env
 local/
 TODO.md
+compose.yml

@@ -99,13 +99,13 @@ PROMPT_INTRO = {
 payments that make up a larger payment. For payment direction, consider + and - (plus and minus)
 sign as well as color or any surrounding text.""",
     (False, True): """You listen to a short voice note in which the user describes one or more payments they
-made or received. Extract every payment the speaker mentions. For payment direction, go by the
-speaker's wording (e.g. "paid", "bought", "spent" = expense; "received", "got refunded", "salary" = income).""",
+made or received using german language. Extract every payment the speaker mentions. For payment direction, go by the
+speaker's wording (e.g. "bezahlt", "gekauft", "ausgegeben", "an (...) geschickt" = expense; "bekommen", "(...) hat mir (...) geschickt", "gehalt" = income).""",
     (True, True): """You are given a screenshot of a payment notification, payment app screen or receipt
 AND a voice note from the user. The voice note adds context to the screenshot (what was bought, which
 category, how it was paid, corrections). If the voice note talks about the payment shown in the screenshot,
-merge both into ONE payment; where they conflict, the voice note wins. If the voice note also mentions
-further, separate payments that are not in the screenshot, include them as well. In the screenshot,
+merge both into ONE payment; where they conflict, the screenshot wins. If the voice note also mentions
+further, separate payments that are not in the screenshot, ignore them. In the screenshot,
 extract only the most prominent payments and DO NOT include smaller payments that make up a larger
 payment. For payment direction, consider + and - (plus and minus) sign, color or surrounding text in
 the screenshot, and the speaker's wording in the voice note.""",
@@ -297,6 +297,7 @@ def build_comment(p: Payment, marker: str, part: int, parts: int) -> str:
 
 
 async def notify(title: str, message: str, tags: str = "white_check_mark"):
+    print(title, message, tags)
     if not NTFY_TOPIC:
         return
     try:
