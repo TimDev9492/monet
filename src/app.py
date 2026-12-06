@@ -363,7 +363,9 @@ async def background_process_upload(raw: bytes, spread_months: int, image_id: st
                             "comment": build_comment(payment, marker, part, spread_months),
                         },
                     )
-                bookings.append(payment.merchant or "Transaction")
+                # bookings.append(payment.merchant or "Transaction")
+                connective = 'to' if payment.direction == 'expense' else 'from'
+                bookings.append(f'[{payment.amount} {payment.currency} - {payment.direction} {connective} {payment.merchant}]')
             except Exception as exc:
                 pass
 
