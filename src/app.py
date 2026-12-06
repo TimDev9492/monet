@@ -148,7 +148,7 @@ def build_prompt(has_image: bool, has_audio: bool, categories: list[str]) -> str
     return PROMPT_INTRO[(has_image, has_audio)] + "\n" + rules
 
 
-app = FastAPI(title="monet-poc")
+app = FastAPI(title="monet")
 inference_lock = asyncio.Lock()
 
 
