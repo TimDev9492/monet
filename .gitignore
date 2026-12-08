@@ -4,3 +4,4 @@ src/assets/*
 local/
 TODO.md
 compose.yml
+mcp-auth/
