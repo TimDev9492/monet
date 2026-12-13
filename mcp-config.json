@@ -1,0 +1,29 @@
+{
+  "mcpServers": {
+    "ezbookkeeping": {
+      "type": "http",
+      "url": "${env:EBK_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${env:EBK_MCP_TOKEN}"
+      },
+      "toolFilter": {
+        "mode": "exclude",
+        "tools": ["add_transaction", "delete_transaction"]
+      }
+    },
+    "scalable-capital": {
+      "command": "mcp-remote",
+      "args": [
+        "https://mcp.scalable.capital/mcp",
+        "${env:CALLBACK_PORT}",
+        "--host",
+        "localhost",
+        "--bind-host",
+        "0.0.0.0"
+      ],
+      "env": {
+        "MCP_REMOTE_CONFIG_DIR": "/data/mcp-auth"
+      }
+    }
+  }
+}

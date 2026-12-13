@@ -44,7 +44,7 @@ MAX_SIDE = int(os.environ.get("MAX_SIDE", "1280"))
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MIN_CONFIDENCE = float(os.environ.get("MIN_CONFIDENCE", "0.5"))
 MAX_SPREAD_MONTHS = 36
-NUM_CTX = int(os.environ.get("NUM_CTX", "4096"))  # raise (e.g. 8192) if image + audio get truncated
+NUM_CTX = int(os.environ.get("NUM_CTX", "8192"))  # raise (e.g. 8192) if image + audio get truncated
 
 # --- Audio settings ---------------------------------------------------------
 MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -74,13 +74,29 @@ EBK_TX_INCOME, EBK_TX_EXPENSE = 2, 3
 EBK_CAT_INCOME, EBK_CAT_EXPENSE = "1", "2"
 
 
+def parse_env_list(name: str, default: str) -> tuple[str, ...]:
+    value = os.getenv(name, default)
+    values = tuple(
+        item.strip()
+        for item in value.split(",")
+        if item.strip()
+    )
+
+    if not values:
+        raise ValueError(f"{name} must contain at least one value")
+
+    return values
+
+
+PAYMENT_METHODS = parse_env_list("EBK_PAYMENT_METHODS", "unknown")
+
 class Payment(BaseModel):
     direction: Literal["expense", "income", "transfer", "unknown"]
     amount: float = Field(description="Positive number, decimal point, no currency symbol")
     currency: str = Field(description="ISO code such as EUR, or empty string")
     merchant: str = Field(description="Merchant or counterparty name, or empty string")
     date: str = Field(description="YYYY-MM-DD, or empty string if not visible")
-    payment_method: Literal["paypal", "bank_account", "transfer", "cash", "unknown"]
+    payment_method: Literal[*PAYMENT_METHODS]
     category: str = Field(description="Best matching category from the allowed list, or empty string")
     description: str = Field(description="Give a detailed description of the products/services that were bought, or empty string")
     confidence: float = Field(description="0.0 to 1.0, how sure you are about the values")
@@ -111,6 +127,7 @@ payment. For payment direction, consider + and - (plus and minus) sign, color or
 the screenshot, and the speaker's wording in the voice note.""",
 }
 
+# TODO: PASS PAYMENT METHODS AND PROMPTS FROM CONFIGS
 PROMPT_RULES = """
 Rules:
 - amount: positive number. Convert decimal commas (12,50) to decimal points (12.50).
