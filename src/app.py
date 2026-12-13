@@ -66,7 +66,7 @@ EBK_ACCOUNT_MAP: dict[str, str] = json.loads(os.environ.get("EBK_ACCOUNT_MAP", "
 EBK_FALLBACK_EXPENSE_CATEGORY = os.environ.get("EBK_FALLBACK_EXPENSE_CATEGORY", "")
 EBK_FALLBACK_INCOME_CATEGORY = os.environ.get("EBK_FALLBACK_INCOME_CATEGORY", "")
 EBK_MERCHANT_TAGS = os.environ.get("EBK_MERCHANT_TAGS", "true").lower() == "true"
-EBK_ACCOUNT_EXCLUDE = os.environt.get("EBK_ACCOUNT_EXCLUDE", "")
+EBK_ACCOUNT_EXCLUDE = os.environ.get("EBK_ACCOUNT_EXCLUDE", "")
 COMMENT_MAX_LEN = 200
 
 TZ = ZoneInfo(EBK_TIMEZONE)
