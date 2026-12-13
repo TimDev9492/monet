@@ -67,6 +67,7 @@ EBK_FALLBACK_EXPENSE_CATEGORY = os.environ.get("EBK_FALLBACK_EXPENSE_CATEGORY", 
 EBK_FALLBACK_INCOME_CATEGORY = os.environ.get("EBK_FALLBACK_INCOME_CATEGORY", "")
 EBK_MERCHANT_TAGS = os.environ.get("EBK_MERCHANT_TAGS", "true").lower() == "true"
 EBK_ACCOUNT_EXCLUDE = os.environ.get("EBK_ACCOUNT_EXCLUDE", "")
+EBK_TRANSACTION_CATEGORY_EXCLUDE = os.environ.get("EBK_TRANSACTION_CATEGORY_EXCLUDE", "")
 COMMENT_MAX_LEN = 200
 
 TZ = ZoneInfo(EBK_TIMEZONE)
@@ -186,7 +187,7 @@ class Lookups(BaseModel):
     tags: dict[str, str]
 
 
-async def load_lookups(ebk: Ebk, account_id_exclude: list[str] = []) -> Lookups:
+async def load_lookups(ebk: Ebk, account_id_exclude: list[str] = [], category_id_exclude: list[str] = []) -> Lookups:
     raw_cats = await ebk.call("GET", "transaction/categories/list.json")
     categories: dict[str, dict[str, str]] = {"income": {}, "expense": {}}
     for key, kind in ((EBK_CAT_INCOME, "income"), (EBK_CAT_EXPENSE, "expense")):
@@ -194,7 +195,7 @@ async def load_lookups(ebk: Ebk, account_id_exclude: list[str] = []) -> Lookups:
             if parent.get("hidden"):
                 continue
             for sub in parent.get("subCategories") or []:
-                if not sub.get("hidden"):
+                if not sub.get("hidden") and sub.get("id") not in category_id_exclude:
                     categories[kind][f"{parent['name']} / {sub['name']}"] = sub["id"]
 
     accounts: dict[str, dict[str, str]] = {}
@@ -313,12 +314,12 @@ async def notify(title: str, message: str, tags: str = "white_check_mark"):
 
 
 async def background_process_upload(
-    jpeg: bytes | None, wav: bytes | None, spread_months: int, image_id: str, account_id_exclude: list[str] = []
+    jpeg: bytes | None, wav: bytes | None, spread_months: int, image_id: str, account_id_exclude: list[str] = [], category_id_exclude: list[str] = []
 ):
     async with ebk_client() as http:
         ebk = Ebk(http)
         try:
-            lookups = await load_lookups(ebk)
+            lookups = await load_lookups(ebk, account_id_exclude, category_id_exclude)
         except Exception as exc:
             await notify("ezBookkeeping Error", f"Lookup failed: {exc}", "x")
             return
@@ -505,11 +506,15 @@ async def upload(
     file: UploadFile | None = File(None, description="Screenshot / receipt image (optional)"),
     audio: UploadFile | None = File(None, description="Voice note (optional)"),
     spread_months: int = Form(1),
-    exclude_accounts: str = Form(""),
+    exclude_account_ids: str = Form(""),
+    exclude_category_ids: str = Form(""),
     authorization: str = Header(default=""),
 ):
-    exclude_ids_str = EBK_ACCOUNT_EXCLUDE if not exclude_accounts else exclude_accounts
+    exclude_ids_str = EBK_ACCOUNT_EXCLUDE if not exclude_account_ids else exclude_account_ids
     account_id_exclude = exclude_ids_str.split(',') if exclude_ids_str else []
+
+    exclude_transaction_cat_str = EBK_TRANSACTION_CATEGORY_EXCLUDE if not exclude_category_ids else exclude_category_ids
+    category_id_exclude = exclude_category_ids.split(',') if exclude_transaction_cat_str else []
 
     if not hmac.compare_digest(authorization, f"Bearer {API_TOKEN}"):
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -529,7 +534,7 @@ async def upload(
     # Image-only uploads hash exactly as before, so existing dedup markers keep working.
     image_id = hashlib.sha256(raw_image + (b"\x00" + raw_audio if raw_audio else b"")).hexdigest()[:16]
 
-    background_tasks.add_task(background_process_upload, jpeg, wav, spread_months, image_id, account_id_exclude)
+    background_tasks.add_task(background_process_upload, jpeg, wav, spread_months, image_id, account_id_exclude, category_id_exclude)
 
     return {
         "status": "accepted",
